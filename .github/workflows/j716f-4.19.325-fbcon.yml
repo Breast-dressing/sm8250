@@ -1,0 +1,54 @@
+name: J716F 4.19 fbcon diagnostic build
+
+on:
+  push:
+    branches: [debug/j716f-4.19-fbcon-console]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable fbcon before the build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ci/build-audio.sh")
+          s = p.read_text()
+          needle = "make O=out -j$(nproc) -k Image 2>&1 | tee -a build.log\n"
+          insert = (
+              "# Diagnostic: add framebuffer console support for EROFS boot logging.\n"
+              "./scripts/config --file out/.config -e FRAMEBUFFER_CONSOLE -e FRAMEBUFFER_CONSOLE_DETECT_PRIMARY -e DRM_FBDEV_EMULATION -e FONT_8x16\n"
+              "make O=out olddefconfig 2>&1 | tee -a build.log\n"
+              "grep -Fx CONFIG_FRAMEBUFFER_CONSOLE=y out/.config\n"
+              "grep -Fx CONFIG_DRM_FBDEV_EMULATION=y out/.config\n"
+          )
+          if needle not in s:
+              raise SystemExit("build script needle not found")
+          p.write_text(s.replace(needle, insert + needle, 1))
+          PY
+
+      - name: Build 4.19.325 Image with exact Linaro 7.5 toolchain
+        run: bash ci/build-audio.sh
+
+      - name: Publish diagnostic release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-4.19.325-fbcon-console
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 fbcon diagnostic" \
+              --notes "Diagnostic 4.19.325 kernel with framebuffer console for screen boot logs." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
