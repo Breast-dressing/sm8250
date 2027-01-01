@@ -1,0 +1,55 @@
+name: J716F 4.19 EROFS QEMU test build
+
+on:
+  push:
+    branches: [debug/j716f-4.19-erofs-qemu]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable QEMU serial and virtio before the build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ci/build-audio.sh")
+          s = p.read_text()
+          needle = "make O=out -j$(nproc) -k Image 2>&1 | tee -a build.log\n"
+          insert = (
+              "# Diagnostic QEMU test: PL011 serial console, virtio-mmio block, devtmpfs, initramfs.\n"
+              "./scripts/config --file out/.config -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e ARM_AMBA -e DEVTMPFS -e DEVTMPFS_MOUNT -e VIRTIO -e VIRTIO_MMIO -e VIRTIO_BLK\n"
+              "make O=out olddefconfig 2>&1 | tee -a build.log\n"
+              "grep -Fx CONFIG_SERIAL_AMBA_PL011_CONSOLE=y out/.config\n"
+              "grep -Fx CONFIG_VIRTIO_BLK=y out/.config\n"
+              "grep -Fx CONFIG_DEVTMPFS=y out/.config\n"
+          )
+          if needle not in s:
+              raise SystemExit("build script needle not found")
+          p.write_text(s.replace(needle, insert + needle, 1))
+          PY
+
+      - name: Build 4.19.325 QEMU test Image with exact Linaro 7.5 toolchain
+        run: bash ci/build-audio.sh
+
+      - name: Publish QEMU test release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-4.19.325-erofs-qemu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 EROFS QEMU test kernel" \
+              --notes "Diagnostic 4.19.325 kernel with PL011/virtio for QEMU EROFS mount testing." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
