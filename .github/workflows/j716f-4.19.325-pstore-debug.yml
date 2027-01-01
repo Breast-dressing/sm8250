@@ -1,0 +1,70 @@
+name: J716F 4.19.325 pstore debug kernel
+
+on:
+  push:
+    branches:
+      - debug/j716f-4.19.325-pstore
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable PSTORE and ramoops in debug branch defconfig
+        run: |
+          set -euo pipefail
+          defconfig=arch/arm64/configs/vendor/j716f_defconfig
+          test -f "$defconfig"
+          cat >> "$defconfig" <<'EOF'
+          CONFIG_PSTORE=y
+          CONFIG_PSTORE_DEFLATE_COMPRESS=y
+          # CONFIG_PSTORE_LZO_COMPRESS is not set
+          # CONFIG_PSTORE_LZ4_COMPRESS is not set
+          # CONFIG_PSTORE_LZ4HC_COMPRESS is not set
+          # CONFIG_PSTORE_842_COMPRESS is not set
+          # CONFIG_PSTORE_ZSTD_COMPRESS is not set
+          CONFIG_PSTORE_CONSOLE=y
+          CONFIG_PSTORE_PMSG=y
+          CONFIG_PSTORE_RAM=y
+          EOF
+          tail -n 15 "$defconfig"
+
+      - name: Verify LZ4 partial-decode fix is present
+        run: grep -q "partial_decode" lib/lz4/lz4_decompress.c
+
+      - name: Build 4.19.325 pstore debug Image
+        run: bash ci/build-audio.sh
+
+      - name: Verify PSTORE config and debug Image
+        run: |
+          set -euo pipefail
+          grep -Fx 'CONFIG_PSTORE=y' dist/kernel.config
+          grep -Fx 'CONFIG_PSTORE_CONSOLE=y' dist/kernel.config
+          grep -Fx 'CONFIG_PSTORE_PMSG=y' dist/kernel.config
+          grep -Fx 'CONFIG_PSTORE_RAM=y' dist/kernel.config
+          grep -Fx 'CONFIG_PSTORE_DEFLATE_COMPRESS=y' dist/kernel.config
+          grep -aFq 'Linux version 4.19.325' dist/Image
+          cat dist/kernelrelease dist/revision
+          cat dist/SHA256SUMS
+
+      - name: Publish debug kernel release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-4.19.325-pstore-debug
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 pstore debug kernel" \
+              --notes "Debug-only pstore/ramoops kernel for first-screen log capture. Branch: ${GITHUB_REF_NAME}. Base kernel commit: 08cadc154228f87178fc016e18da58029b1c4af8. Enables CONFIG_PSTORE, PSTORE_CONSOLE, PSTORE_PMSG, PSTORE_RAM. Not for the main branch." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
