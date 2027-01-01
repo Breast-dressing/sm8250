@@ -205,7 +205,6 @@ static int dsi_display_bl_write(struct dsi_display *dsi_display, u32 bl_lvl,
 
 	mutex_lock(&panel->panel_lock);
 	if (!dsi_panel_initialized(panel)) {
-		dsi_bl_log("dispbl SKIP panel not init, req=%u hbm=%u", bl_lvl, hbm);
 		rc = -EINVAL;
 		goto error;
 	}
@@ -219,23 +218,6 @@ static int dsi_display_bl_write(struct dsi_display *dsi_display, u32 bl_lvl,
 	bl_scale_sv = panel->bl_config.bl_scale_sv;
 	bl_temp = (u32)bl_temp * bl_scale_sv / MAX_SV_BL_SCALE_LEVEL;
 
-	/*
-	 * A scale below full range is the only reason a requested level lands
-	 * dimmer than the panel can show, so report it once instead of on
-	 * every frame of a slider drag.
-	 */
-	if ((bl_scale != MAX_BL_SCALE_LEVEL ||
-	     bl_scale_sv != MAX_SV_BL_SCALE_LEVEL)) {
-		static bool scale_logged;
-
-		if (!scale_logged) {
-			scale_logged = true;
-			DSI_INFO("bl scale %u/%u, sv %u/%u\n", bl_scale,
-				 MAX_BL_SCALE_LEVEL, bl_scale_sv,
-				 MAX_SV_BL_SCALE_LEVEL);
-		}
-	}
-
 	DSI_DEBUG("bl_scale = %u, bl_scale_sv = %u, bl_lvl = %u\n",
 		bl_scale, bl_scale_sv, (u32)bl_temp);
 	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
@@ -245,10 +227,6 @@ static int dsi_display_bl_write(struct dsi_display *dsi_display, u32 bl_lvl,
 		       dsi_display->name, rc);
 		goto error;
 	}
-
-	dsi_bl_log("dispbl in=%u scaled=%u scale=%u/%u sv=%u/%u hbm=%u",
-		   bl_lvl, (u32)bl_temp, bl_scale, MAX_BL_SCALE_LEVEL,
-		   bl_scale_sv, MAX_SV_BL_SCALE_LEVEL, hbm);
 
 	rc = dsi_panel_set_backlight(panel, (u32)bl_temp, hbm);
 	if (rc)
@@ -325,8 +303,6 @@ static int dsi_display_cmd_engine_enable(struct dsi_display *display)
 		goto done;
 	}
 
-	dsi_bl_log("ENG on %s", current->comm);
-
 	display_for_each_ctrl(i, display) {
 		ctrl = &display->ctrl[i];
 		if (!ctrl->ctrl || (ctrl == m_ctrl))
@@ -366,8 +342,6 @@ static int dsi_display_cmd_engine_disable(struct dsi_display *display)
 		display->cmd_engine_refcount--;
 		goto done;
 	}
-
-	dsi_bl_log("ENG off %s", current->comm);
 
 	display_for_each_ctrl(i, display) {
 		ctrl = &display->ctrl[i];
@@ -1846,7 +1820,6 @@ static int dsi_display_is_ulps_req_valid(struct dsi_display *display,
 	return true;
 }
 
-
 /**
  * dsi_display_set_ulps() - set ULPS state for DSI lanes.
  * @dsi_display:         DSI display handle.
@@ -1861,7 +1834,6 @@ static int dsi_display_set_ulps(struct dsi_display *display, bool enable)
 	int rc = 0;
 	int i = 0;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
-
 
 	if (!display) {
 		DSI_ERR("Invalid params\n");
@@ -1947,7 +1919,6 @@ static int dsi_display_set_clamp(struct dsi_display *display, bool enable)
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
 	bool ulps_enabled = false;
 
-
 	if (!display) {
 		DSI_ERR("Invalid params\n");
 		return -EINVAL;
@@ -2010,7 +1981,6 @@ static int dsi_display_ctrl_setup(struct dsi_display *display)
 	int i = 0;
 	struct dsi_display_ctrl *ctrl, *m_ctrl;
 
-
 	if (!display) {
 		DSI_ERR("Invalid params\n");
 		return -EINVAL;
@@ -2052,7 +2022,6 @@ static int dsi_display_phy_idle_on(struct dsi_display *display,
 	int rc = 0;
 	int i = 0;
 	struct dsi_display_ctrl *m_ctrl, *ctrl;
-
 
 	if (!display) {
 		DSI_ERR("Invalid params\n");
@@ -2983,14 +2952,12 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 {
 	struct dsi_display *display;
 	int rc = 0, ret = 0;
-	ktime_t t0;
 
 	if (!host || !msg) {
 		DSI_ERR("Invalid params\n");
 		return 0;
 	}
 
-	t0 = ktime_get();
 	display = to_dsi_display(host);
 
 	/* Avoid sending DCS commands when ESD recovery is pending */
@@ -3068,18 +3035,8 @@ error_disable_clks:
 		       display->name, ret);
 	}
 error:
-	if (msg->tx_buf && msg->tx_len) {
-		u8 cmd = ((const u8 *)msg->tx_buf)[0];
-
-		if ((cmd == 0x51 || cmd == 0xc2) &&
-		    ktime_to_us(ktime_get() - t0) > 12000)
-			dsi_bl_log("XFER slow %lluus c=%02x rc=%d %s",
-				   ktime_to_us(ktime_get() - t0), cmd, rc,
-				   current->comm);
-	}
 	return rc;
 }
-
 
 static struct mipi_dsi_host_ops dsi_host_ops = {
 	.attach = dsi_host_attach,
@@ -3392,7 +3349,6 @@ int dsi_pre_clkoff_cb(void *priv,
 	int rc = 0, i;
 	struct dsi_display *display = priv;
 	struct dsi_display_ctrl *ctrl;
-
 
 	/*
 	 * If Idle Power Collapse occurs immediately after a CMD
@@ -4756,7 +4712,6 @@ static void dsi_display_validate_dms_fps(struct dsi_display_mode *cur_mode,
 	}
 }
 
-
 static int dsi_display_set_mode_sub(struct dsi_display *display,
 				    struct dsi_display_mode *mode,
 				    u32 flags)
@@ -5185,9 +5140,6 @@ static int dsi_display_bind(struct device *dev,
 		DSI_ERR("[%s] debugfs init failed, rc=%d\n", display->name, rc);
 		goto error;
 	}
-
-	/* world readable trace, /proc/bl_log */
-	dsi_bl_log_init();
 
 	atomic_set(&display->clkrate_change_pending, 0);
 	display->cached_clk_rate = 0;
@@ -6940,8 +6892,6 @@ int dsi_display_set_mode(struct dsi_display *display,
 	timing = adj_mode.timing;
 	adjust_timing_by_ctrl_count(display, &adj_mode);
 
-	dsi_bl_log("SETMODE %uHz flags=%x", timing.refresh_rate, flags);
-
 	if (!display->panel->cur_mode) {
 		display->panel->cur_mode =
 			kzalloc(sizeof(struct dsi_display_mode), GFP_KERNEL);
@@ -7355,7 +7305,6 @@ int dsi_display_prepare(struct dsi_display *display)
 
 	/* Set up ctrl isr before enabling core clk */
 	dsi_display_ctrl_isr_configure(display, true);
-
 
 	if (mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) {
 		if (display->is_cont_splash_enabled &&

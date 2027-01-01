@@ -8,276 +8,13 @@
 #include <linux/gpio.h>
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
-#include <linux/ktime.h>
 #include <linux/sched.h>
-#include <linux/fs.h>
-#include <linux/file.h>
-#include <linux/version.h>
-#include <linux/proc_fs.h>
-#include <linux/uaccess.h>
-#include <linux/sysctl.h>
 #include <video/mipi_display.h>
 
 #include "dsi_panel.h"
 #include "dsi_ctrl_hw.h"
 #include "dsi_parser.h"
 #include "sde_dbg.h"
-
-/*
- * Bring-up trace for a device whose adbd cannot read dmesg, kmsg or debugfs.
- *
- * Writing a file from here does not survive SELinux: the write runs in the
- * context of whoever asked for the brightness change, and on this build that
- * context may not create files under /data/local/tmp at all - which is why
- * the earlier attempt left no log behind. So the lines are kept in a small
- * ring in kernel memory and published through world readable nodes instead:
- * they can be read with cat, no root and no policy involved.
- */
-#define DSI_BL_LOG_LINES	1024
-#define DSI_BL_LOG_LINE		192
-
-static char dsi_bl_log_ring[DSI_BL_LOG_LINES][DSI_BL_LOG_LINE];
-static int dsi_bl_log_head;
-static DEFINE_SPINLOCK(dsi_bl_log_lock);
-
-void dsi_bl_log(const char *fmt, ...)
-{
-	unsigned long flags;
-	char msg[160];
-	char line[DSI_BL_LOG_LINE];
-	va_list args;
-	int len;
-
-	va_start(args, fmt);
-	len = vsnprintf(msg, sizeof(msg), fmt, args);
-	va_end(args);
-
-	if (len <= 0)
-		return;
-
-	/* milliseconds since boot, so the rate and the gaps are visible */
-	snprintf(line, sizeof(line), "%lld %s",
-		 ktime_to_ms(ktime_get()), msg);
-	line[sizeof(line) - 1] = '\0';
-
-	/*
-	 * Ring only: printing every line to the serial console runs inside
-	 * panel_lock, right between the DCS write and the clock shutdown,
-	 * which is exactly the timing this trace is meant to observe.
-	 */
-
-	spin_lock_irqsave(&dsi_bl_log_lock, flags);
-	memcpy(dsi_bl_log_ring[dsi_bl_log_head], line, sizeof(line));
-	dsi_bl_log_head = (dsi_bl_log_head + 1) % DSI_BL_LOG_LINES;
-	spin_unlock_irqrestore(&dsi_bl_log_lock, flags);
-}
-EXPORT_SYMBOL(dsi_bl_log);
-
-int dsi_bl_log_dump(char *dst, size_t size)
-{
-	unsigned long flags;
-	size_t n = 0;
-	int i;
-
-	if (!size)
-		return 0;
-
-	spin_lock_irqsave(&dsi_bl_log_lock, flags);
-	for (i = 0; i < DSI_BL_LOG_LINES && n + 1 < size; i++) {
-		const char *s = dsi_bl_log_ring[(dsi_bl_log_head + i) %
-						DSI_BL_LOG_LINES];
-
-		if (!s[0])
-			continue;
-		n += scnprintf(dst + n, size - n, "%s\n", s);
-	}
-	spin_unlock_irqrestore(&dsi_bl_log_lock, flags);
-
-	return n;
-}
-EXPORT_SYMBOL(dsi_bl_log_dump);
-
-/* newest lines that fit, in order; used where only a window is shown */
-int dsi_bl_log_dump_tail(char *dst, size_t size)
-{
-	unsigned long flags;
-	size_t n = 0, need = 0;
-	int idx[128];
-	int m = 0, j;
-
-	if (size < 2)
-		return 0;
-
-	spin_lock_irqsave(&dsi_bl_log_lock, flags);
-	for (j = 0; j < DSI_BL_LOG_LINES && m < ARRAY_SIZE(idx); j++) {
-		int k = (dsi_bl_log_head - 1 - j + 2 * DSI_BL_LOG_LINES) %
-			DSI_BL_LOG_LINES;
-		const char *s = dsi_bl_log_ring[k];
-		size_t l;
-
-		if (!s[0])
-			continue;
-		l = strlen(s) + 1;
-		if (need + l > size - 1)
-			break;
-		need += l;
-		idx[m++] = k;
-	}
-
-	for (j = m - 1; j >= 0; j--) {
-		const char *s = dsi_bl_log_ring[idx[j]];
-
-		n += scnprintf(dst + n, size - n, "%s\n", s);
-	}
-	spin_unlock_irqrestore(&dsi_bl_log_lock, flags);
-
-	return n;
-}
-EXPORT_SYMBOL(dsi_bl_log_dump_tail);
-
-struct dsi_bl_snap {
-	char *buf;
-	size_t len;
-};
-
-static int dsi_bl_proc_open(struct inode *inode, struct file *file)
-{
-	struct dsi_bl_snap *snap;
-	size_t size = DSI_BL_LOG_LINES * DSI_BL_LOG_LINE + 1;
-
-	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
-	if (!snap)
-		return -ENOMEM;
-	snap->buf = kzalloc(size, GFP_KERNEL);
-	if (!snap->buf) {
-		kfree(snap);
-		return -ENOMEM;
-	}
-	snap->len = dsi_bl_log_dump(snap->buf, size);
-	file->private_data = snap;
-
-	return 0;
-}
-
-static ssize_t dsi_bl_proc_read(struct file *file, char __user *ubuf,
-				size_t count, loff_t *ppos)
-{
-	struct dsi_bl_snap *snap = file->private_data;
-
-	return simple_read_from_buffer(ubuf, count, ppos, snap->buf,
-				       snap->len);
-}
-
-static int dsi_bl_proc_release(struct inode *inode, struct file *file)
-{
-	struct dsi_bl_snap *snap = file->private_data;
-
-	if (snap) {
-		kfree(snap->buf);
-		kfree(snap);
-	}
-
-	return 0;
-}
-
-static const struct file_operations dsi_bl_proc_fops = {
-	.owner = THIS_MODULE,
-	.open = dsi_bl_proc_open,
-	.read = dsi_bl_proc_read,
-	.release = dsi_bl_proc_release,
-	.llseek = default_llseek,
-};
-
-/*
- * Third outlet, and the one the platform policy is most likely to allow:
- * a sysctl under /proc/sys/kernel. The read runs in the context of whatever
- * process asked for it, so the same handler can also materialise the log as
- * a file that process is allowed to create - reading the sysctl is enough to
- * get /data/local/tmp/bl.log written with the reader's own credentials.
- */
-#define DSI_BL_SYSCTL_SIZE	8192
-
-static char dsi_bl_sysctl_buf[DSI_BL_SYSCTL_SIZE];
-
-static void dsi_bl_log_to_file(const char *buf, size_t len)
-{
-	struct file *f;
-	loff_t pos = 0;
-
-	f = filp_open("/data/local/tmp/bl.log",
-		      O_WRONLY | O_CREAT | O_TRUNC, 0666);
-	if (IS_ERR(f))
-		return;
-
-	kernel_write(f, buf, len, &pos);
-	filp_close(f, NULL);
-}
-
-/*
- * Write the whole ring out. Meant to be called from a path that runs in the
- * context of a userspace process, so the file is created by that process and
- * not by the kernel on behalf of system_server.
- */
-void dsi_bl_log_flush(void)
-{
-	size_t size = DSI_BL_LOG_LINES * DSI_BL_LOG_LINE + 1;
-	char *buf = kmalloc(size, GFP_KERNEL);
-
-	if (!buf)
-		return;
-
-	dsi_bl_log_to_file(buf, dsi_bl_log_dump(buf, size));
-	kfree(buf);
-}
-EXPORT_SYMBOL(dsi_bl_log_flush);
-
-static int dsi_bl_sysctl_handler(struct ctl_table *table, int write,
-				 void __user *buffer, size_t *lenp,
-				 loff_t *ppos)
-{
-	if (!write) {
-		int n;
-
-		dsi_bl_log_flush();
-
-		n = dsi_bl_log_dump(dsi_bl_sysctl_buf,
-				    sizeof(dsi_bl_sysctl_buf) - 1);
-		dsi_bl_sysctl_buf[n] = '\0';
-	}
-
-	return proc_dostring(table, write, buffer, lenp, ppos);
-}
-
-static struct ctl_table dsi_bl_ctl_table[] = {
-	{
-		.procname = "bl_log",
-		.data = dsi_bl_sysctl_buf,
-		.maxlen = sizeof(dsi_bl_sysctl_buf),
-		.mode = 0444,
-		.proc_handler = dsi_bl_sysctl_handler,
-	},
-	{ }
-};
-
-static struct ctl_path dsi_bl_ctl_path[] = {
-	{ .procname = "kernel", },
-	{ }
-};
-
-void dsi_bl_log_init(void)
-{
-	static bool registered;
-
-	if (registered)
-		return;
-	registered = true;
-
-	proc_create("bl_log", 0444, NULL, &dsi_bl_proc_fops);
-
-	if (!register_sysctl_paths(dsi_bl_ctl_path, dsi_bl_ctl_table))
-		pr_warn("dsi: could not register /proc/sys/kernel/bl_log\n");
-}
-EXPORT_SYMBOL(dsi_bl_log_init);
 
 /**
  * topology is currently defined by a set of following 3 values:
@@ -655,7 +392,6 @@ static int dsi_panel_reset(struct dsi_panel *panel)
 		gpio_set_value(r_config->reset_gpio,
 			       r_config->sequence[i].level);
 
-
 		if (r_config->sequence[i].sleep_ms)
 			usleep_range(r_config->sequence[i].sleep_ms * 1000,
 				(r_config->sequence[i].sleep_ms * 1000) + 100);
@@ -717,7 +453,6 @@ static int dsi_panel_set_pinctrl_state(struct dsi_panel *panel, bool enable)
 
 	return rc;
 }
-
 
 static int dsi_panel_power_on(struct dsi_panel *panel)
 {
@@ -834,7 +569,6 @@ static void dsi_panel_override_on_brightness(struct dsi_panel *panel,
 
 		buf[1] = (level >> 8) & 0xff;
 		buf[2] = level & 0xff;
-		dsi_bl_log("onbl level=%u", level);
 		break;
 	}
 }
@@ -972,7 +706,6 @@ static int dsi_panel_dcs_set_display_brightness_c2(struct mipi_dsi_device *dsi,
 }
 */
 
-
 static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	u32 bl_lvl, u8 hbm)
 {
@@ -1037,12 +770,6 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 
 	if (rc < 0)
 		DSI_ERR("failed to update dcs backlight:%d\n", bl_lvl);
-
-	dsi_bl_log("tx lvl=%u hbm=%u cmd=%02x rc=%d rr=%u",
-		   bl_lvl, hbm,
-		   panel->bl_config.bl_dcs_subtype == 0xc2 ? 0xc2 : 0x51,
-		   (int)rc,
-		   panel->cur_mode ? panel->cur_mode->timing.refresh_rate : 0);
 
 	return rc;
 }
@@ -1124,8 +851,6 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl, u8 hbm)
 		rc = -ENOTSUPP;
 	}
 
-	dsi_bl_log("setbl type=%d lvl=%u hbm=%u rc=%d",
-		   bl->type, bl_lvl, hbm, rc);
 	return rc;
 }
 
@@ -2489,7 +2214,6 @@ static int dsi_panel_parse_reset_sequence(struct dsi_panel *panel)
 		seq++;
 	}
 
-
 error_free_arr_32:
 	kfree(arr_32);
 error:
@@ -2828,15 +2552,6 @@ static int dsi_panel_parse_bl_config(struct dsi_panel *panel)
 	}
 
 error:
-	dsi_bl_log("blcfg type=%d max=%u ui_max=%u min=%u dcs_sub=%02x inv=%d upd=%d gpio=%d",
-		   panel->bl_config.type,
-		   panel->bl_config.bl_max_level,
-		   panel->bl_config.brightness_max_level,
-		   panel->bl_config.bl_min_level,
-		   panel->bl_config.bl_dcs_subtype,
-		   panel->bl_config.bl_inverted_dbv,
-		   panel->bl_config.bl_update,
-		   panel->bl_config.en_gpio);
 	return rc;
 }
 
@@ -2871,7 +2586,6 @@ void dsi_dsc_pclk_param_calc(struct msm_display_dsc_info *dsc, int intf_width)
 	dsc->bytes_per_pkt = bytes_in_slice * slice_per_pkt;
 	dsc->pkt_per_line = slice_per_intf / slice_per_pkt;
 }
-
 
 int dsi_dsc_populate_static_param(struct msm_display_dsc_info *dsc)
 {
@@ -3030,7 +2744,6 @@ int dsi_dsc_populate_static_param(struct msm_display_dsc_info *dsc)
 
 	return 0;
 }
-
 
 static int dsi_panel_parse_phy_timing(struct dsi_display_mode *mode,
 		struct dsi_parser_utils *utils)
@@ -3460,7 +3173,6 @@ static int dsi_panel_parse_panel_mode_caps(struct dsi_display_mode *mode,
 
 	return 0;
 };
-
 
 static int dsi_panel_parse_dms_info(struct dsi_panel *panel)
 {
@@ -4224,7 +3936,6 @@ void dsi_panel_calc_dsi_transfer_time(struct dsi_host_common_cfg *config,
 	display_mode->pixel_clk_khz =  display_mode->pixel_clk_khz / 1000;
 }
 
-
 int dsi_panel_get_mode(struct dsi_panel *panel,
 			u32 index, struct dsi_display_mode *mode,
 			int topology_override)
@@ -4872,7 +4583,6 @@ int dsi_panel_enable(struct dsi_panel *panel)
 		panel->panel_initialized = true;
 	}
 
-	dsi_bl_log("panel ON rc=%d init=%d", rc, panel->panel_initialized);
 	DSI_INFO("%s: panel on\n",__func__);
 	mutex_unlock(&panel->panel_lock);
 	return rc;
@@ -4961,7 +4671,6 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 
-	dsi_bl_log("panel OFF rc=%d", rc);
 	DSI_INFO("panel off\n");
 	mutex_unlock(&panel->panel_lock);
 	return rc;

@@ -118,18 +118,10 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 
 	if (!c_conn->allow_bl_update) {
 		c_conn->unset_bl_level = bl_lvl;
-		dsi_bl_log("conn CACHED b=%d lvl=%d unset=%d pwr=%d st=%x hbm=%d %s",
-			   brightness, bl_lvl, c_conn->unset_bl_level,
-			   bd->props.power, bd->props.state, hbm,
-			   current->comm);
 		return 0;
 	}
 
 	if (c_conn->ops.set_backlight) {
-		dsi_bl_log("conn SEND b=%d lvl=%d unset=%d pwr=%d st=%x hbm=%d %s",
-			   brightness, bl_lvl, c_conn->unset_bl_level,
-			   bd->props.power, bd->props.state, hbm,
-			   current->comm);
 		/* skip notifying user space if bl is 0 */
 		if (brightness != 0) {
 			event.type = DRM_EVENT_SYS_BACKLIGHT;
@@ -154,17 +146,6 @@ static const struct backlight_ops sde_backlight_device_ops = {
 	.update_status = sde_backlight_device_update_status,
 	.get_brightness = sde_backlight_device_get_brightness,
 };
-
-/*
- * Second copy of the bring-up trace, next to the backlight device itself:
- * cat /sys/class/backlight/panel0-backlight/bl_log
- */
-static ssize_t bl_log_show(struct device *dev, struct device_attribute *attr,
-			   char *buf)
-{
-	return dsi_bl_log_dump(buf, PAGE_SIZE);
-}
-static DEVICE_ATTR_RO(bl_log);
 
 static int sde_backlight_setup(struct sde_connector *c_conn,
 					struct drm_device *dev)
@@ -202,8 +183,6 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		return -ENODEV;
 	}
 	display_count++;
-
-	device_create_file(&c_conn->bl_device->dev, &dev_attr_bl_log);
 
 	return 0;
 }
