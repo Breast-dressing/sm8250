@@ -1,0 +1,84 @@
+name: J716F 4.19 EROFS LZ4 fix build
+
+on:
+  push:
+    branches: [debug/j716f-4.19-erofs-lz4fix]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Backport and commit the LZ4 partial-decode fix
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h; do
+            curl -fsSL -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/Breast-dressing/Lenovo_TB_J716F_kernel/contents/$f?ref=2814bc591db1e8e2d8834d240df53e39cc8ce33b" \
+              -o "$f"
+          done
+          sed -i 's|#include <linux/unaligned.h>|#include <asm/unaligned.h>|' lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("lib/lz4/lz4defs.h")
+          s = p.read_text()
+          if "#ifndef LZ4_DISTANCE_MAX" not in s:
+              s = s.replace("#include <asm/unaligned.h>\n",
+                            "#include <asm/unaligned.h>\n\n#ifndef LZ4_DISTANCE_MAX\n#define LZ4_DISTANCE_MAX 65535\n#endif\n", 1)
+              p.write_text(s)
+          PY
+          grep -q "partial_decode" lib/lz4/lz4_decompress.c
+          git add lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h
+          if ! git diff --cached --quiet; then
+            git commit -m "lib/lz4: backport partial-decode fixes for EROFS 6.6 [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+          echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Enable fbcon/simplefb and QEMU test drivers
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ci/build-audio.sh")
+          s = p.read_text()
+          needle = "make O=out -j$(nproc) -k Image 2>&1 | tee -a build.log\n"
+          insert = (
+              "# Diagnostic build: withdrawn EROFS 6.6 LZ4 dependency + fbcon/simplefb + QEMU.\n"
+              "./scripts/config --file out/.config -e FB -e FB_SIMPLE -e FRAMEBUFFER_CONSOLE -e FRAMEBUFFER_CONSOLE_DETECT_PRIMARY -e DRM_FBDEV_EMULATION -e FONT_8x16 -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e ARM_AMBA -e DEVTMPFS -e DEVTMPFS_MOUNT -e VIRTIO -e VIRTIO_MMIO -e VIRTIO_BLK\n"
+              "make O=out olddefconfig 2>&1 | tee -a build.log\n"
+              "grep -Fx CONFIG_FB_SIMPLE=y out/.config\n"
+              "grep -Fx CONFIG_FRAMEBUFFER_CONSOLE=y out/.config\n"
+              "grep -Fx CONFIG_SERIAL_AMBA_PL011_CONSOLE=y out/.config\n"
+              "grep -Fx CONFIG_VIRTIO_BLK=y out/.config\n"
+          )
+          if needle not in s:
+              raise SystemExit("build script needle not found")
+          p.write_text(s.replace(needle, insert + needle, 1))
+          PY
+
+      - name: Build 4.19.325 LZ4-fixed Image with exact Linaro 7.5 toolchain
+        run: bash ci/build-audio.sh
+
+      - name: Publish LZ4-fix release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-4.19.325-erofs-lz4fix
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 EROFS LZ4/fbcon fix kernel" \
+              --notes "4.19.325 kernel with the newer LZ4 partial-decode implementation required by the 6.6 EROFS backport, plus fbcon/simplefb and QEMU test drivers." \
+              --prerelease --target "$(git rev-parse HEAD)"
+          fi
