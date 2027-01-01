@@ -1,0 +1,38 @@
+name: J716F 4.19 EROFS LZ4 fix clean kernel
+
+on:
+  push:
+    branches: [debug/j716f-4.19-erofs-lz4fix-clean]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify LZ4 partial-decode fix is present
+        run: grep -q "partial_decode" lib/lz4/lz4_decompress.c
+
+      - name: Build 4.19.325 LZ4-fixed clean Image with exact Linaro 7.5 toolchain
+        run: bash ci/build-audio.sh
+
+      - name: Publish clean LZ4-fix release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-4.19.325-erofs-lz4fix-clean
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 EROFS LZ4 fix clean kernel" \
+              --notes "Clean j716f_defconfig build (no fbcon/QEMU debugging options) with the LZ4 partial-decode backport required by the EROFS 6.6 backport." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
