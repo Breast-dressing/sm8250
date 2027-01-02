@@ -1,0 +1,68 @@
+name: J716F USB role swap build
+on:
+  push:
+    branches: [fix/j716f-usb-role-swap-build]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Apply USB role-swap fix
+        run: git apply ci/j716f-usb-role-swap.patch
+
+      - name: Build 4.19.325 Image
+        run: bash ci/build-audio.sh
+
+      - name: Verify USB role-swap fix
+        run: |
+          grep -F pogo_irq_handler dist/System.map
+          grep -aFq 'data role device while sourcing; swapping power role first' dist/Image
+          grep -aFq 'power role swap before data role switch failed' dist/Image
+          grep -aFq 'Linux version 4.19.325-perf+ ' dist/Image
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: j716f-usb-role-swap
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish test release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=j716f-usb-role-swap-v1
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "J716F 4.19.325 USB role swap fix" \
+              --notes "Request PD power-role swap before a data-role host->device switch while sourcing; avoids the source+UFP 900E state and lets the connected device become charger/source." \
+              --prerelease --target "$GITHUB_SHA"
+          fi
+
+      - name: Publish fix source to production
+        run: |
+          set -euo pipefail
+          cp ci/j716f-usb-role-swap.patch /tmp/usb-role-swap.patch
+          git fetch origin 4.19.325-5.15bpf
+          git checkout -f -B publish-fix FETCH_HEAD
+          if grep -q 'data role device while sourcing' drivers/usb/pd/policy_engine.c; then
+            echo "Fix already present on production branch"
+          else
+            git apply /tmp/usb-role-swap.patch
+            git add drivers/usb/pd/policy_engine.c
+            git -c user.name='DSH' -c user.email='dsh@local' commit -m 'usb: swap power role before data role device switch'
+            git push origin HEAD:4.19.325-5.15bpf
+          fi
