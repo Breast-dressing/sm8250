@@ -3977,6 +3977,31 @@ static int usbpd_typec_dr_set(const struct typec_capability *cap,
 		return -EINVAL;
 	}
 
+	if (do_swap && role == TYPEC_DEVICE && pd->current_pr == PR_SRC) {
+		/*
+		 * Switching data role to device while J716F is still sourcing
+		 * VBUS puts the port into source+UFP with the OTG boost enabled.
+		 * On J716F that transition wedges the USB/charger path and the
+		 * device drops into 900E. Hand the power role to the partner
+		 * first so it becomes the charger; if the partner refuses the
+		 * power role swap, abort instead of entering source+UFP.
+		 */
+		usbpd_err(&pd->dev,
+			"data role device while sourcing; swapping power role first\n");
+		ret = usbpd_do_swap(pd, false, 2000);
+		if (ret) {
+			usbpd_err(&pd->dev,
+				"power role swap before data role switch failed (%d)\n",
+				ret);
+			return ret;
+		}
+		if (pd->current_pr != PR_SINK) {
+			usbpd_err(&pd->dev,
+				"power role is not sink after swap\n");
+			return -EPROTO;
+		}
+	}
+
 	if (do_swap) {
 		ret = usbpd_do_swap(pd, true, 100);
 		if (ret)
